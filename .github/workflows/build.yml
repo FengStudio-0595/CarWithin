@@ -8,18 +8,13 @@ on:
 jobs:
   build:
     name: TDSCarKit (unsigned ipa)
-    runs-on: macos-14
+    runs-on: macos-13
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check accessory identity
-        run: |
-          if [ -z "$(ls -A App/BundledIdentity 2>/dev/null)" ]; then
-            echo "::warning::App/BundledIdentity 为空：编译能过，但装机后 CarPlay 会因缺少 MFi 身份而失败。"
-          else
-            ls -l App/BundledIdentity
-          fi
+      - name: Check bundled identity
+        run: ls -l App/BundledIdentity
 
       - name: Generate Xcode project
         run: python3 Tools/generate_project.py
@@ -38,6 +33,7 @@ jobs:
           set -euo pipefail
           APP="$(find build/source/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -print -quit)"
           echo "app: $APP"; test -n "$APP"
+          ls -l "$APP/certificate.p7b" "$APP/leaf.cer" "$APP/private.x963"
           rm -rf Payload; mkdir Payload; cp -R "$APP" Payload/
           zip -qry CarWithin-unsigned.ipa Payload
           ls -lh CarWithin-unsigned.ipa
