@@ -1,0 +1,50 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main, ae8]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: TDSCarKit (unsigned ipa)
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check accessory identity
+        run: |
+          if [ -z "$(ls -A App/BundledIdentity 2>/dev/null)" ]; then
+            echo "::warning::App/BundledIdentity 为空：编译能过，但装机后 CarPlay 会因缺少 MFi 身份而失败。"
+          else
+            ls -l App/BundledIdentity
+          fi
+
+      - name: Generate Xcode project
+        run: python3 Tools/generate_project.py
+
+      - name: Build (no signing)
+        run: |
+          set -o pipefail
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build/source \
+            PRODUCT_BUNDLE_IDENTIFIER=com.hanlinzhou.SameDeviceCarPlayPoC \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$(find build/source/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -print -quit)"
+          echo "app: $APP"; test -n "$APP"
+          rm -rf Payload; mkdir Payload; cp -R "$APP" Payload/
+          zip -qry CarWithin-unsigned.ipa Payload
+          ls -lh CarWithin-unsigned.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-unsigned-ipa
+          path: CarWithin-unsigned.ipa
+          if-no-files-found: error
