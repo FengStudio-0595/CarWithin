@@ -66,6 +66,8 @@ final class NativeReceiver {
     private let motorcyclePXC = CfmotoOutput(name: "motorcycle-pxc")
     private let cfmoto5 = CfmotoOutput(name: "cfmoto5")
     private let cfmoto62 = CfmotoOutput(name: "cfmoto62")
+    /// 极核 AE8 8 寸：同一套编码/推流管线，transport 换成官方 iOS 方言。
+    private let ae8 = CfmotoOutput(name: "ae8")
     var onCfmotoState: ((String) -> Void)?
     private let tailing = TailingOutput()
     var onTailingState: ((String) -> Void)?
@@ -147,12 +149,20 @@ final class NativeReceiver {
             if let profile = configuration.cfmotoProfile,
                let target = configuration.cfmotoAddress.flatMap({ $0.isEmpty ? nil : $0 })
                    ?? PxcConnection.gateway(for: configuration.address) {
-                let output = profile == .sixInch ? self.cfmoto62 : self.cfmoto5
+                let output = profile.usesAe8Transport ? self.ae8 : (profile == .sixInch ? self.cfmoto62 : self.cfmoto5)
                 let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
                     versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
                     model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
                     width: configuration.width, height: configuration.height, rotation: 1)
+                let screen = (configuration.width, configuration.height)
+                let transport: ((String, String) -> any FrameTransport)? = profile.usesAe8Transport
+                    ? { local, remote in
+                        Ae8Connection(localIP: local, targetIP: remote, phone: phone, screenSize: screen,
+                                      log: { [weak self] in self?.log($0) })
+                    }
+                    : nil
                 output.start(localAddress: configuration.address, targetAddress: target, phone: phone, profile: profile,
+                             transport: transport,
                              onState: { [weak self] in self?.onCfmotoState?($0) },
                              onLog: { [weak self] in self?.log($0) },
                              requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "春风解码恢复") },

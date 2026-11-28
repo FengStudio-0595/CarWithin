@@ -23,6 +23,13 @@ struct CfmotoProfile: Equatable {
     static let fiveInch = CfmotoProfile(width: 800, height: 386, fps: 25, bitrate: 2_500_000, label: "春风 5 寸")
     static let sixInch = CfmotoProfile(width: 1024, height: 515, fps: 30, bitrate: 4_500_000, label: "春风 6.2 寸")
 
+    /// 极核 AE8 / AE8 S+ 8 寸：面板 1280×675，H.264 4:2:0 按 1280×672 编码送过去。
+    /// 走的是官方 iOS 客户端方言（10710/10711 + JSON 指令），不是春风/老款极核的 EasyConn。
+    static let ae8 = CfmotoProfile(width: 1280, height: 672, fps: 30, bitrate: 4_000_000, label: "极核 AE8 8 寸")
+
+    /// AE8 需要换一套 transport（见 Ae8Connection）。
+    var usesAe8Transport: Bool { self == .ae8 }
+
     var encodeWidth: Int { width - width % 2 }
     var encodeHeight: Int { height % 2 == 0 ? height : height + 1 }
     var sourceFPS: Int { max(30, fps) }
@@ -36,6 +43,20 @@ struct CfmotoProfile: Equatable {
     /// 极核码率公式：2.5 Mbit/s @25 FPS，按协商帧率线性换算。
     static func bitrate(for fps: Int) -> Int { 2_500_000 * max(1, fps) / 25 }
 }
+
+/// `CfmotoOutput` 只依赖这几个动作：具体走 EasyConn（春风/老款极核，10920/10921/10922）
+/// 还是 AE8 的官方 iOS 方言（10710/10711 + JSON 指令），由注入的 transport 决定。
+protocol FrameTransport: AnyObject {
+    var mediaSize: PxcConnection.MediaSize { get }
+    func start() throws
+    func waitForH264Request() throws
+    func sendH264(_ accessUnit: Data) throws
+    func checkHealth() throws
+    func close()
+}
+
+extension PxcConnection: FrameTransport {}
+extension Ae8Connection: FrameTransport {}
 
 /// 春风仪表投屏输出：把 CarPlay 的 H.264 解回像素，缩放成仪表尺寸重新编码，
 /// 再按仪表逐帧请求（PXC 协议，10920/10921/10922）送过去。
@@ -51,11 +72,12 @@ final class CfmotoOutput {
     deinit { stop() }
 
     func start(localAddress: String, targetAddress: String, phone: TailingPhoneInfo, profile: CfmotoProfile,
+               transport: ((String, String) -> any FrameTransport)? = nil,
                onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
                requestKeyframe: @escaping () -> Void, onGiveUp: (() -> Void)? = nil) {
         stop()
         let next = Session(queue: queue, localAddress: localAddress, targetAddress: targetAddress,
-                           phone: phone, profile: profile,
+                           phone: phone, profile: profile, transportFactory: transport,
                            onState: onState, onLog: onLog, requestKeyframe: requestKeyframe, onGiveUp: onGiveUp)
         session = next
         next.start()
@@ -76,6 +98,7 @@ final class CfmotoOutput {
     private final class Session: @unchecked Sendable {
         let queue: DispatchQueue
         let profile: CfmotoProfile
+        let transportFactory: ((String, String) -> any FrameTransport)?
         let onState: (String) -> Void
         let onLog: (String) -> Void
         let requestKeyframe: () -> Void
@@ -98,7 +121,7 @@ final class CfmotoOutput {
         /// 协商前用 profile 的默认值（5 寸 25 FPS / 2.5 Mbit/s），协商后用仪表报的 fps 换算。
         private var effectiveFps: Int
         private var effectiveBitrate: Int
-        private var connection: PxcConnection?
+        private var connection: (any FrameTransport)?
         private var decoder: TailingH264Decoder?
         private var encoder: H264Encoder?
         private var scaledBuffer: CVPixelBuffer?
@@ -112,13 +135,15 @@ final class CfmotoOutput {
         private var status = ""
 
         init(queue: DispatchQueue, localAddress: String, targetAddress: String, phone: TailingPhoneInfo,
-             profile: CfmotoProfile, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
+             profile: CfmotoProfile, transportFactory: ((String, String) -> any FrameTransport)?,
+             onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
              requestKeyframe: @escaping () -> Void, onGiveUp: (() -> Void)? = nil) {
             self.queue = queue
             self.localAddress = localAddress
             self.targetAddress = targetAddress
             self.phone = phone
             self.profile = profile
+            self.transportFactory = transportFactory
             self.encodeWidth = profile.pxcWidth
             self.encodeHeight = profile.pxcHeight
             self.effectiveFps = profile.fps
@@ -137,8 +162,9 @@ final class CfmotoOutput {
                 var disconnectedSince: TimeInterval?
                 let maxReconnectDuration: TimeInterval = 180
                 while active {
-                    let conn = PxcConnection(localIP: localAddress, targetIP: targetAddress,
-                                             phone: phone, dashboard: profile.label, discoversEasyConn: profile.discoversEasyConn, log: onLog)
+                    let conn: any FrameTransport = transportFactory?(localAddress, targetAddress)
+                        ?? PxcConnection(localIP: localAddress, targetIP: targetAddress, phone: phone,
+                                         dashboard: profile.label, discoversEasyConn: profile.discoversEasyConn, log: onLog)
                     guard installConnection(conn) else { break }
                     do {
                         try conn.start()
@@ -231,8 +257,8 @@ final class CfmotoOutput {
 
         private var active: Bool { lock.withLock { !cancelled } }
 
-        private func installConnection(_ next: PxcConnection) -> Bool {
-            let previous: PxcConnection? = lock.withLock {
+        private func installConnection(_ next: any FrameTransport) -> Bool {
+            let previous: (any FrameTransport)? = lock.withLock { () -> (any FrameTransport)? in
                 guard !cancelled else { return nil }
                 let old = connection
                 connection = next
@@ -242,14 +268,14 @@ final class CfmotoOutput {
             return active
         }
 
-        private func clearConnection(_ target: PxcConnection) {
+        private func clearConnection(_ target: any FrameTransport) {
             lock.withLock {
                 if connection === target { connection = nil }
             }
         }
 
         private func closeCurrentConnection() {
-            let current = lock.withLock { () -> PxcConnection? in
+            let current = lock.withLock { () -> (any FrameTransport)? in
                 let old = connection
                 connection = nil
                 return old
@@ -267,7 +293,7 @@ final class CfmotoOutput {
         }
 
         func cancel() {
-            let current = lock.withLock { () -> PxcConnection? in
+            let current = lock.withLock { () -> (any FrameTransport)? in
                 cancelled = true
                 let old = connection
                 connection = nil
